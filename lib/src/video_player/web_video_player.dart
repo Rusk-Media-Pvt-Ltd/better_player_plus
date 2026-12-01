@@ -1,0 +1,350 @@
+import 'dart:async';
+import 'dart:js_interop';
+import 'dart:js_interop_unsafe';
+import 'dart:ui_web' as ui_web;
+
+import 'package:better_player_plus/src/configuration/better_player_buffering_configuration.dart';
+import 'package:better_player_plus/src/video_player/video_player_platform_interface.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_web_plugins/flutter_web_plugins.dart';
+import 'package:web/web.dart' as web;
+
+/// Browser playback: one `<video>` element per player, HLS through hls.js
+/// (loaded by the host page) unless the browser plays HLS natively (Safari).
+class BetterPlayerWeb extends VideoPlayerPlatform {
+  static void registerWith(Registrar registrar) {
+    VideoPlayerPlatform.instance = BetterPlayerWeb();
+  }
+
+  final Map<int, _WebPlayer> _players = {};
+  int _nextId = 1;
+
+  @override
+  Future<void> init() async {
+    for (final player in _players.values) {
+      player.dispose();
+    }
+    _players.clear();
+  }
+
+  @override
+  Future<int?> create({BetterPlayerBufferingConfiguration? bufferingConfiguration}) async {
+    final id = _nextId++;
+    final player = _WebPlayer(id);
+    ui_web.platformViewRegistry.registerViewFactory(_viewType(id), (int _) => player.element);
+    _players[id] = player;
+    return id;
+  }
+
+  @override
+  Future<void> dispose(int? textureId) async => _players.remove(textureId)?.dispose();
+
+  @override
+  Future<void> setDataSource(int? textureId, DataSource dataSource) async {
+    final uri = dataSource.uri;
+    if (dataSource.sourceType != DataSourceType.network || uri == null) {
+      throw PlatformException(code: 'unsupported', message: 'Web playback supports network sources only');
+    }
+    _player(textureId)?.load(
+      uri,
+      key: dataSource.key,
+      isHls: dataSource.formatHint == VideoFormat.hls || uri.contains('.m3u8'),
+    );
+  }
+
+  @override
+  Stream<VideoEvent> videoEventsFor(int? textureId) => _player(textureId)?.events ?? const Stream.empty();
+
+  @override
+  Future<void> setLooping(int? textureId, bool looping) async => _player(textureId)?.element.loop = looping;
+
+  @override
+  Future<void> play(int? textureId) async => _player(textureId)?.play();
+
+  @override
+  Future<void> pause(int? textureId) async => _player(textureId)?.pause();
+
+  @override
+  Future<void> setVolume(int? textureId, double volume) async {
+    final element = _player(textureId)?.element;
+    if (element == null) {
+      return;
+    }
+    element
+      ..volume = volume.clamp(0.0, 1.0)
+      ..muted = volume == 0;
+  }
+
+  @override
+  Future<void> setSpeed(int? textureId, double speed) async => _player(textureId)?.element.playbackRate = speed;
+
+  @override
+  Future<void> seekTo(int? textureId, Duration? position) async {
+    if (position == null) {
+      return;
+    }
+    _player(textureId)?.element.currentTime = position.inMilliseconds / 1000;
+  }
+
+  @override
+  Future<Duration> getPosition(int? textureId) async {
+    final seconds = _player(textureId)?.element.currentTime ?? 0;
+    return Duration(milliseconds: (seconds * 1000).round());
+  }
+
+  @override
+  Future<DateTime?> getAbsolutePosition(int? textureId) async => null;
+
+  @override
+  Future<void> setTrackParameters(int? textureId, int? width, int? height, int? bitrate) async {}
+
+  @override
+  Future<void> setBufferTargets(int? textureId, int minBufferMs, int maxBufferMs) async {}
+
+  @override
+  Future<String?> getDiagnostics(int? textureId) async => null;
+
+  @override
+  Future<void> preCache(DataSource dataSource, int preCacheSize) async {}
+
+  @override
+  Future<void> stopPreCache(String url, String? cacheKey) async {}
+
+  @override
+  Future<void> enablePictureInPicture(int? textureId, double? top, double? left, double? width, double? height) async {}
+
+  @override
+  Future<void> disablePictureInPicture(int? textureId) async {}
+
+  @override
+  Future<bool?> isPictureInPictureEnabled(int? textureId) async => false;
+
+  @override
+  Future<void> setAudioTrack(int? textureId, String? name, int? index) async {}
+
+  @override
+  Future<void> setMixWithOthers(int? textureId, bool mixWithOthers) async {}
+
+  @override
+  Future<void> clearCache() async {}
+
+  @override
+  // Keyed by player: a PlatformViewLink creates its view once per element, so
+  // without the key a controller swapping in a new player keeps the old,
+  // disposed <video> on screen while the new one plays detached.
+  Widget buildView(int? textureId) =>
+      HtmlElementView(key: ValueKey<int?>(textureId), viewType: _viewType(textureId));
+
+  _WebPlayer? _player(int? id) => _players[id];
+
+  static String _viewType(int? id) => 'better_player_web_$id';
+}
+
+class _WebPlayer {
+  _WebPlayer(int id)
+      : element = web.HTMLVideoElement()
+          ..id = 'better_player_web_$id'
+          ..playsInline = true
+          ..autoplay = false
+          ..controls = false
+          ..style.width = '100%'
+          ..style.height = '100%'
+          ..style.border = 'none'
+          ..style.objectFit = 'contain'
+          ..style.pointerEvents = 'none' {
+    _listen('loadedmetadata', _onLoadedMetadata);
+    _listen('ended', (_) {
+      _wantsPlaying = false;
+      _emit(VideoEventType.completed);
+    });
+    _listen('pause', (_) => _resumeAfterRelocation());
+    _listen('waiting', (_) => _emit(VideoEventType.bufferingStart));
+    _listen('playing', (_) => _emit(VideoEventType.bufferingEnd));
+    _listen('canplay', (_) => _emit(VideoEventType.bufferingEnd));
+    _listen('progress', (_) => _onProgress());
+    _listen('error', (_) => _onError(element.error?.message ?? 'Media error ${element.error?.code}'));
+  }
+
+  final web.HTMLVideoElement element;
+  final StreamController<VideoEvent> _events = StreamController<VideoEvent>.broadcast();
+  final List<(String, JSFunction)> _listeners = [];
+  _Hls? _hls;
+  bool _initialized = false;
+  bool _disposed = false;
+  String _key = '';
+
+  /// What the app last asked for. The element's own `paused` is not that: a
+  /// controller shared by two screens (a feed under a pushed player) gets one
+  /// platform view per screen, the single <video> moves into the newest one,
+  /// and the browser pauses a media element whenever it leaves the document.
+  bool _wantsPlaying = false;
+
+  Stream<VideoEvent> get events => _events.stream;
+
+  void load(String uri, {required String key, required bool isHls}) {
+    _key = key;
+    _detachHls();
+    _initialized = false;
+    // hls.js wherever MSE exists, so ABR behaves the same in every browser
+    // (Chrome now also claims native HLS, without the start-level control);
+    // native only where it is the sole option (iOS Safari without MSE).
+    final useHlsJs = isHls && _Hls.available && _Hls.isSupported();
+    if (isHls && !useHlsJs && element.canPlayType('application/vnd.apple.mpegurl').isEmpty) {
+      _onError('HLS is not supported in this browser');
+      return;
+    }
+    if (useHlsJs) {
+      final hls = _Hls(_HlsConfig(capLevelToPlayerSize: true, abrEwmaDefaultEstimate: 5000000))
+        ..on('hlsError', ((JSAny _, _HlsErrorData data) {
+          if (data.fatal) {
+            _onError('HLS ${data.type}: ${data.details}');
+          }
+        }).toJS)
+        ..loadSource(uri)
+        ..attachMedia(element);
+      _hls = hls;
+    } else {
+      element.src = uri;
+    }
+  }
+
+  void pause() {
+    _wantsPlaying = false;
+    element.pause();
+  }
+
+  // Resumes once the element is back in the document; a pause the app asked
+  // for, or the end of the stream, clears [_wantsPlaying] first.
+  void _resumeAfterRelocation() {
+    if (_disposed || !_wantsPlaying || element.ended || !element.paused) {
+      return;
+    }
+    if (!element.isConnected) {
+      web.window.requestAnimationFrame(((JSNumber _) => _resumeAfterRelocation()).toJS);
+      return;
+    }
+    unawaited(play().catchError((Object _) {}));
+  }
+
+  Future<void> play() async {
+    _wantsPlaying = true;
+    try {
+      await element.play().toDart;
+    } catch (e) {
+      final error = e as JSObject?;
+      final name = error != null && error.isA<web.DOMException>() ? (error as web.DOMException).name : null;
+      // A pause() that lands while play() is still pending rejects it; that is
+      // the app changing its mind, not a failure.
+      if (name == 'AbortError') {
+        return;
+      }
+      if (name != 'NotAllowedError') {
+        rethrow;
+      }
+      // Browsers block unmuted autoplay without a user gesture; muted playback
+      // is always allowed. Only if the app still wants it: a pause that
+      // arrived meanwhile (an ad break starting) must not be overridden.
+      if (!_wantsPlaying || _disposed) {
+        return;
+      }
+      element.muted = true;
+      await element.play().toDart;
+    }
+  }
+
+  void dispose() {
+    _disposed = true;
+    _wantsPlaying = false;
+    _detachHls();
+    element.pause();
+    for (final (type, fn) in _listeners) {
+      element.removeEventListener(type, fn);
+    }
+    _listeners.clear();
+    element
+      ..removeAttribute('src')
+      ..load();
+    _events.close();
+  }
+
+  void _onLoadedMetadata(web.Event _) {
+    if (_initialized) {
+      return;
+    }
+    _initialized = true;
+    final seconds = element.duration;
+    _events.add(VideoEvent(
+      eventType: VideoEventType.initialized,
+      key: _key,
+      duration: Duration(milliseconds: seconds.isFinite ? (seconds * 1000).round() : 0),
+      size: Size(element.videoWidth.toDouble(), element.videoHeight.toDouble()),
+    ));
+  }
+
+  void _onProgress() {
+    final ranges = element.buffered;
+    _events.add(VideoEvent(
+      eventType: VideoEventType.bufferingUpdate,
+      key: _key,
+      buffered: [
+        for (var i = 0; i < ranges.length; i++)
+          DurationRange(
+            Duration(milliseconds: (ranges.start(i) * 1000).round()),
+            Duration(milliseconds: (ranges.end(i) * 1000).round()),
+          ),
+      ],
+    ));
+  }
+
+  void _onError(String message) {
+    if (_events.isClosed) {
+      return;
+    }
+    _events.addError(PlatformException(code: 'VideoError', message: message));
+  }
+
+  void _emit(VideoEventType type) {
+    if (!_events.isClosed) {
+      _events.add(VideoEvent(eventType: type, key: _key));
+    }
+  }
+
+  void _listen(String type, void Function(web.Event) handler) {
+    final fn = handler.toJS;
+    element.addEventListener(type, fn);
+    _listeners.add((type, fn));
+  }
+
+  void _detachHls() {
+    _hls?.destroy();
+    _hls = null;
+  }
+}
+
+@JS('Hls')
+extension type _Hls._(JSObject _) implements JSObject {
+  external _Hls([_HlsConfig? config]);
+
+  static bool get available => globalContext.has('Hls');
+
+  external static bool isSupported();
+  external void loadSource(String url);
+  external void attachMedia(web.HTMLMediaElement media);
+  external void destroy();
+  external void on(String event, JSFunction callback);
+}
+
+// hls.js starts every stream from its 500 kbps default estimate, i.e. the
+// lowest rung, and climbs only after several segments, so short vertical clips
+// play out blurry. Start from a broadband estimate and let the element's
+// rendered size cap the rung instead.
+extension type _HlsConfig._(JSObject _) implements JSObject {
+  external factory _HlsConfig({bool capLevelToPlayerSize, int abrEwmaDefaultEstimate});
+}
+
+extension type _HlsErrorData._(JSObject _) implements JSObject {
+  external bool get fatal;
+  external String get type;
+  external String get details;
+}

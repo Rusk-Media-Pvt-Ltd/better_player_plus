@@ -13,11 +13,14 @@ dependencies:
     sdk: flutter
   flutter_localizations:
     sdk: flutter
+  flutter_web_plugins:
+    sdk: flutter
   collection: ^1.19.1
   wakelock_plus: ^1.4.0
   path_provider: ^2.1.5
   visibility_detector: ^0.4.0+2
   flutter_widget_from_html_core: ^0.17.0
+  web: ^1.0.0
 
 dev_dependencies:
   flutter_test:
@@ -32,3 +35,6 @@ flutter:
         pluginClass: BetterPlayerPlugin
       ios:
         pluginClass: BetterPlayerPlugin
+      web:
+        pluginClass: BetterPlayerWeb
+        fileName: src/video_player/web_video_player.dart

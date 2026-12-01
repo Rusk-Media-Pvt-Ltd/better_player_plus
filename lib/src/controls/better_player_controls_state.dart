@@ -5,6 +5,7 @@ import 'package:better_player_plus/src/controls/better_player_clickable_widget.d
 import 'package:better_player_plus/src/core/better_player_utils.dart';
 import 'package:collection/collection.dart' show IterableExtension;
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 
 ///Base class for both material and cupertino controls
@@ -382,7 +383,7 @@ abstract class BetterPlayerControlsState<T extends StatefulWidget> extends State
   );
 
   void _showModalBottomSheet(List<Widget> children) {
-    Platform.isAndroid ? _showMaterialBottomSheet(children) : _showCupertinoModalBottomSheet(children);
+    kIsWeb || Platform.isAndroid ? _showMaterialBottomSheet(children) : _showCupertinoModalBottomSheet(children);
   }
 
   void _showCupertinoModalBottomSheet(List<Widget> children) {

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:better_player_plus/src/asms/better_player_asms_data_holder.dart';
 import 'package:better_player_plus/src/core/better_player_utils.dart';
 import 'package:better_player_plus/src/hls/better_player_hls_utils.dart';
+import 'package:flutter/foundation.dart';
 
 ///Base helper class for ASMS parsing.
 class BetterPlayerAsmsUtils {
@@ -30,6 +31,10 @@ class BetterPlayerAsmsUtils {
   ///Request data from given uri along with headers. May return null if resource
   ///is not available or on error.
   static Future<String?> getDataFromUrl(String url, [Map<String, String?>? headers]) async {
+    // dart:io HttpClient does not exist in the browser; hls.js handles the manifest itself.
+    if (kIsWeb) {
+      return null;
+    }
     try {
       final request = await _httpClient.getUrl(Uri.parse(url));
       if (headers != null) {
