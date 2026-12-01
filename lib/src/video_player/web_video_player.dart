@@ -32,7 +32,7 @@ class BetterPlayerWeb extends VideoPlayerPlatform {
   Future<int?> create({BetterPlayerBufferingConfiguration? bufferingConfiguration}) async {
     final id = _nextId++;
     final player = _WebPlayer(id);
-    ui_web.platformViewRegistry.registerViewFactory(_viewType(id), (int _) => player.element);
+    ui_web.platformViewRegistry.registerViewFactory(_viewType(id), (int _) => player.newHost());
     _players[id] = player;
     return id;
   }
@@ -167,6 +167,18 @@ class _WebPlayer {
   }
 
   final web.HTMLVideoElement element;
+
+  /// One container per platform view built for this player. Two screens can
+  /// show the same player at once (a page and a hidden copy of its player,
+  /// a feed under a pushed route); a <video> can sit in one place only, so it
+  /// lives in whichever container Flutter is painting — see [_placeElement].
+  final List<web.HTMLDivElement> _hosts = [];
+
+  /// Containers that have been in the page; one that has left it again
+  /// belongs to a disposed view.
+  final Set<web.HTMLDivElement> _attachedHosts = {};
+  int? _placeFrame;
+
   final StreamController<VideoEvent> _events = StreamController<VideoEvent>.broadcast();
   final List<(String, JSFunction)> _listeners = [];
   _Hls? _hls;
@@ -207,6 +219,45 @@ class _WebPlayer {
     } else {
       element.src = uri;
     }
+  }
+
+  /// A new container for a platform view of this player.
+  web.HTMLDivElement newHost() {
+    final host = web.HTMLDivElement()
+      ..style.width = '100%'
+      ..style.height = '100%';
+    _hosts.add(host);
+    _placeElement();
+    return host;
+  }
+
+  // Flutter keeps every platform view's element in the page but slots only the
+  // ones it paints this frame: a container whose view has an assigned slot is
+  // on screen. The <video> follows the newest such container, checked each
+  // frame while the player lives; containers of disposed views leave the page
+  // and are dropped.
+  void _placeElement() {
+    _placeFrame = null;
+    if (_disposed) {
+      return;
+    }
+    for (final host in _hosts) {
+      if (host.isConnected) {
+        _attachedHosts.add(host);
+      }
+    }
+    _hosts.removeWhere((h) => !h.isConnected && _attachedHosts.remove(h));
+    web.HTMLDivElement? target;
+    for (final host in _hosts.reversed) {
+      if (host.isConnected && host.parentElement?.assignedSlot != null) {
+        target = host;
+        break;
+      }
+    }
+    if (target != null && element.parentElement != target) {
+      target.append(element);
+    }
+    _placeFrame = web.window.requestAnimationFrame(((JSNumber _) => _placeElement()).toJS);
   }
 
   void pause() {
@@ -256,6 +307,12 @@ class _WebPlayer {
   void dispose() {
     _disposed = true;
     _wantsPlaying = false;
+    final frame = _placeFrame;
+    if (frame != null) {
+      web.window.cancelAnimationFrame(frame);
+    }
+    _hosts.clear();
+    _attachedHosts.clear();
     _detachHls();
     element.pause();
     for (final (type, fn) in _listeners) {
