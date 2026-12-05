@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'dart:math' as math;
 import 'dart:ui_web' as ui_web;
 
 import 'package:better_player_plus/src/configuration/better_player_buffering_configuration.dart';
@@ -148,12 +149,20 @@ class _WebPlayer {
           ..playsInline = true
           ..autoplay = false
           ..controls = false
+          // Block, not the default inline: Flutter sizes a platform view 1x1
+          // and scales it up, and an inline <video> sits on the host's text
+          // baseline — ~13px down in WebKit, which the scale turns into
+          // thousands of pixels off screen (black video on iPhone).
+          ..style.display = 'block'
           ..style.width = '100%'
           ..style.height = '100%'
           ..style.border = 'none'
           ..style.objectFit = 'contain'
           ..style.pointerEvents = 'none' {
-    _listen('loadedmetadata', _onLoadedMetadata);
+    _listen('loadedmetadata', (_) => _maybeInitialized(requireSize: true));
+    // WebKit with hls.js (iPhone) reports the frame size only after
+    // `loadedmetadata`; `resize` brings it.
+    _listen('resize', (_) => _maybeInitialized(requireSize: true));
     _listen('ended', (_) {
       _wantsPlaying = false;
       _emit(VideoEventType.completed);
@@ -161,8 +170,16 @@ class _WebPlayer {
     _listen('pause', (_) => _resumeAfterRelocation());
     _listen('waiting', (_) => _emit(VideoEventType.bufferingStart));
     _listen('playing', (_) => _emit(VideoEventType.bufferingEnd));
-    _listen('canplay', (_) => _emit(VideoEventType.bufferingEnd));
+    _listen('canplay', (_) {
+      // A stream with no picture (audio only) never gets a size.
+      _maybeInitialized(requireSize: false);
+      _emit(VideoEventType.bufferingEnd);
+    });
     _listen('progress', (_) => _onProgress());
+    // WebKit fires no `progress` for MSE (hls.js) media: buffered ranges reach
+    // the app only this way there, and the pool's warm-up of the neighbouring
+    // videos waits on them.
+    _listen('timeupdate', (_) => _onProgress(onlyIfGrown: true));
     _listen('error', (_) => _onError(element.error?.message ?? 'Media error ${element.error?.code}'));
   }
 
@@ -198,16 +215,89 @@ class _WebPlayer {
     _key = key;
     _detachHls();
     _initialized = false;
-    // hls.js wherever MSE exists, so ABR behaves the same in every browser
-    // (Chrome now also claims native HLS, without the start-level control);
-    // native only where it is the sole option (iOS Safari without MSE).
+    final generation = ++_loadGeneration;
+    // The page may fetch hls.js after its first frame (off the boot path);
+    // a load that arrives before it lands waits for it.
+    final script = isHls && !_Hls.available ? _hlsScriptReady() : null;
+    if (script == null) {
+      _load(uri, isHls: isHls);
+      return;
+    }
+    script.then((_) {
+      if (!_disposed && generation == _loadGeneration) {
+        _load(uri, isHls: isHls);
+      }
+    });
+  }
+
+  int _loadGeneration = 0;
+
+  // The broadband start (below) would open a 3G session on a 720p segment that
+  // takes seconds; where the browser measures the link (Chromium), start from
+  // that instead.
+  static int _startEstimate() {
+    const broadband = 5000000;
+    final connection = web.window.navigator.getProperty<JSObject?>('connection'.toJS);
+    final downlink = connection?.getProperty<JSNumber?>('downlink'.toJS)?.toDartDouble;
+    if (downlink == null || downlink <= 0) {
+      return broadband;
+    }
+    return (downlink * 1000000 * 0.8).round().clamp(300000, broadband);
+  }
+
+  /// Index of the smallest rung whose long side covers the screen's long side
+  /// in CSS px (720p on a phone, 1080p on a laptop); -1 leaves ABR uncapped.
+  static int _screenCap(List<_HlsLevel> levels) {
+    final screen = web.window.screen;
+    final need = math.max(screen.width, screen.height);
+    var cap = -1;
+    var capSide = 1 << 30;
+    for (var i = 0; i < levels.length; i++) {
+      final side = math.max(levels[i].width, levels[i].height);
+      if (side >= need && side < capSide) {
+        cap = i;
+        capSide = side;
+      }
+    }
+    return cap;
+  }
+
+  static Future<void>? _hlsScriptReady() {
+    final ready = globalContext['alrightHlsReady'];
+    return ready.isA<JSPromise>() ? (ready! as JSPromise).toDart : null;
+  }
+
+  void _load(String uri, {required bool isHls}) {
+    // Warmed before any view exists: give it a place in the document now.
+    if (!element.isConnected) {
+      _parkingLot.append(element);
+    }
+    // hls.js wherever MSE exists, iOS included: there each native HLS element
+    // is its own AVPlayer, and the pool's preloaded ones made iOS drop media.
+    // Chrome now also claims native HLS, without the start-level control.
     final useHlsJs = isHls && _Hls.available && _Hls.isSupported();
     if (isHls && !useHlsJs && element.canPlayType('application/vnd.apple.mpegurl').isEmpty) {
       _onError('HLS is not supported in this browser');
       return;
     }
     if (useHlsJs) {
-      final hls = _Hls(_HlsConfig(capLevelToPlayerSize: true, abrEwmaDefaultEstimate: 5000000))
+      // CSS size, not device pixels: a 3x phone otherwise caps at 1080p for a
+      // 430 px wide player. Buffers both ways are bounded: several pooled
+      // players buffer at once, and an iPhone pays for it in GC pauses.
+      final hls = _Hls(_HlsConfig(
+        capLevelToPlayerSize: true,
+        ignoreDevicePixelRatio: true,
+        backBufferLength: 10,
+        maxBufferLength: 20,
+        maxMaxBufferLength: 30,
+        abrEwmaDefaultEstimate: _startEstimate(),
+      ));
+      hls
+        // The player-size cap does nothing for a preloading player not laid
+        // out yet, so those fetched 1080p on phones; the screen bounds all.
+        ..on('hlsManifestParsed', ((JSAny _, _HlsManifestData data) {
+          hls.autoLevelCapping = _screenCap(data.levels.toDart);
+        }).toJS)
         ..on('hlsError', ((JSAny _, _HlsErrorData data) {
           if (data.fatal) {
             _onError('HLS ${data.type}: ${data.details}');
@@ -256,9 +346,35 @@ class _WebPlayer {
     }
     if (target != null && element.parentElement != target) {
       target.append(element);
+      // A play() asked for while parked starts now that it is on screen.
+      _resumeAfterRelocation();
+    } else if (target == null && !element.isConnected) {
+      _parkingLot.append(element);
     }
     _placeFrame = web.window.requestAnimationFrame(((JSNumber _) => _placeElement()).toJS);
   }
+
+  // A player with no view on screen yet (the pool's warm next/previous) waits
+  // here, in the document: WebKit opens no MediaSource for a detached <video>,
+  // so on iPhone the warm-up buffered nothing and every swipe started cold.
+  static web.HTMLDivElement get _parkingLot {
+    final lot = _lot ??= web.HTMLDivElement()
+      ..setAttribute('aria-hidden', 'true')
+      ..style.position = 'fixed'
+      ..style.left = '0'
+      ..style.top = '0'
+      ..style.width = '1px'
+      ..style.height = '1px'
+      ..style.overflow = 'hidden'
+      ..style.opacity = '0'
+      ..style.pointerEvents = 'none';
+    if (!lot.isConnected) {
+      web.document.body?.append(lot);
+    }
+    return lot;
+  }
+
+  static web.HTMLDivElement? _lot;
 
   void pause() {
     _wantsPlaying = false;
@@ -268,7 +384,7 @@ class _WebPlayer {
   // Resumes once the element is back in the document; a pause the app asked
   // for, or the end of the stream, clears [_wantsPlaying] first.
   void _resumeAfterRelocation() {
-    if (_disposed || !_wantsPlaying || element.ended || !element.paused) {
+    if (_disposed || !_wantsPlaying || element.ended || !element.paused || _isParked) {
       return;
     }
     if (!element.isConnected) {
@@ -278,8 +394,16 @@ class _WebPlayer {
     unawaited(play().catchError((Object _) {}));
   }
 
+  // iOS pauses a playing video that is not visible; playing one from the
+  // parking lot made the resume-on-pause path re-issue play(), which blocks
+  // the main thread ~1 s on iPhone. It plays once it reaches its view.
+  bool get _isParked => element.parentElement == _lot;
+
   Future<void> play() async {
     _wantsPlaying = true;
+    if (_isParked) {
+      return;
+    }
     try {
       await element.play().toDart;
     } catch (e) {
@@ -321,12 +445,20 @@ class _WebPlayer {
     _listeners.clear();
     element
       ..removeAttribute('src')
-      ..load();
+      ..load()
+      ..remove();
     _events.close();
   }
 
-  void _onLoadedMetadata(web.Event _) {
+  /// Reports the player ready once, with the frame size the layout fits the
+  /// video by: a size of 0 would lay the video out in a 1x1 square (black
+  /// side bars instead of filling the card). [requireSize]: wait for the
+  /// size; false (on `canplay`) gives up waiting.
+  void _maybeInitialized({required bool requireSize}) {
     if (_initialized) {
+      return;
+    }
+    if (requireSize && (element.videoWidth == 0 || element.videoHeight == 0)) {
       return;
     }
     _initialized = true;
@@ -339,8 +471,15 @@ class _WebPlayer {
     ));
   }
 
-  void _onProgress() {
+  double _reportedBufferEnd = -1;
+
+  void _onProgress({bool onlyIfGrown = false}) {
     final ranges = element.buffered;
+    final end = ranges.length == 0 ? 0.0 : ranges.end(ranges.length - 1);
+    if (_events.isClosed || (onlyIfGrown && end == _reportedBufferEnd)) {
+      return;
+    }
+    _reportedBufferEnd = end;
     _events.add(VideoEvent(
       eventType: VideoEventType.bufferingUpdate,
       key: _key,
@@ -390,6 +529,8 @@ extension type _Hls._(JSObject _) implements JSObject {
   external void attachMedia(web.HTMLMediaElement media);
   external void destroy();
   external void on(String event, JSFunction callback);
+  external int get autoLevelCapping;
+  external set autoLevelCapping(int index);
 }
 
 // hls.js starts every stream from its 500 kbps default estimate, i.e. the
@@ -397,7 +538,23 @@ extension type _Hls._(JSObject _) implements JSObject {
 // play out blurry. Start from a broadband estimate and let the element's
 // rendered size cap the rung instead.
 extension type _HlsConfig._(JSObject _) implements JSObject {
-  external factory _HlsConfig({bool capLevelToPlayerSize, int abrEwmaDefaultEstimate});
+  external factory _HlsConfig({
+    bool capLevelToPlayerSize,
+    bool ignoreDevicePixelRatio,
+    int backBufferLength,
+    int maxBufferLength,
+    int maxMaxBufferLength,
+    int abrEwmaDefaultEstimate,
+  });
+}
+
+extension type _HlsManifestData._(JSObject _) implements JSObject {
+  external JSArray<_HlsLevel> get levels;
+}
+
+extension type _HlsLevel._(JSObject _) implements JSObject {
+  external int get width;
+  external int get height;
 }
 
 extension type _HlsErrorData._(JSObject _) implements JSObject {
