@@ -323,6 +323,8 @@ extension SwiftBetterPlayerPlugin {
             result(nil)
         case "pause":
             player.pause(); result(nil)
+        case "getDiagnostics":
+            result(player.diagnosticsSnapshot())
         case "setSpeed":
             if let speed = (argsMap["speed"] as? NSNumber)?.doubleValue { player.setSpeed(speed, result: result) } else { result(nil) }
         case "setTrackParameters":

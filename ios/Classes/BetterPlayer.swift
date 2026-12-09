@@ -696,6 +696,27 @@ public class BetterPlayer: NSObject, FlutterPlatformView, FlutterStreamHandler, 
         }
     }
 
+    /// Player state plus the current item's AVPlayer error log (HTTP status,
+    /// timeouts, network loss): iOS counterpart of Android's diagnosticsSnapshot.
+    /// The item owns its log, so a new source starts with an empty one.
+    public func diagnosticsSnapshot() -> String {
+        guard let item = player.currentItem else { return "no_item" }
+        let buffered = item.loadedTimeRanges.last.map { Int(CMTimeGetSeconds(CMTimeRangeGetEnd($0.timeRangeValue)) * 1000) } ?? 0
+        let bitrate = Int(item.accessLog()?.events.last?.indicatedBitrate ?? 0)
+        let state = "status=\(item.status.rawValue) tcs=\(player.timeControlStatus.rawValue) " +
+            "waiting=\(player.reasonForWaitingToPlay?.rawValue ?? "none") " +
+            "keepUp=\(item.isPlaybackLikelyToKeepUp) bufEmpty=\(item.isPlaybackBufferEmpty) " +
+            "nativeInit=\(isInitialized) pos=\(position()) buffered=\(buffered) " +
+            "size=\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height)) bitrate=\(bitrate) " +
+            "err=\((item.error as NSError?).map { "\($0.domain)(\($0.code))" } ?? "none")"
+        let df = ISO8601DateFormatter()
+        let errors = (item.errorLog()?.events ?? []).suffix(10).map { e in
+            "\(e.date.map { df.string(from: $0) } ?? "-") \(e.errorDomain)(\(e.errorStatusCode)) " +
+                "\(e.errorComment ?? "") uri=\(e.uri ?? "-")"
+        }
+        return String("\(state) | errorLog=\(errors.joined(separator: " ; "))".prefix(2500))
+    }
+
     private func gateLog(_ message: String) {
         // Both: stdout reaches `flutter run`, NSLog (os_log) survives a detached
         // run and shows up in Console / `log collect`.
