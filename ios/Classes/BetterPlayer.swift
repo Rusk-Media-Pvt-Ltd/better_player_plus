@@ -78,6 +78,12 @@ public class BetterPlayer: NSObject, FlutterPlatformView, FlutterStreamHandler, 
 
     private var canStartPlayback: Bool { appIsActive || pictureInPicture }
 
+    // nil until the current item's tracks and duration have loaded off the
+    // main thread; onReadyToPlay waits for it (like ExoPlayer, which only
+    // reports READY once tracks are known) instead of reading asset.tracks
+    // synchronously, which blocks main until the HLS playlist is in.
+    private var assetHasVideo: Bool?
+
     public override init() {
         self.player = AVPlayer()
         super.init()
@@ -306,25 +312,59 @@ public class BetterPlayer: NSObject, FlutterPlatformView, FlutterStreamHandler, 
         lastQualitySize = .zero
         lastQualityBitrate = 0
         gateLog("new item cap=\(Int(maxResolution.width))x\(Int(maxResolution.height)) bitrate=\(Int(peakBitRate))")
+        assetHasVideo = nil
         player.replaceCurrentItem(with: item)
+        loadVideoTrack(item)
+        addObservers(item)
+    }
 
+    private func loadVideoTrack(_ item: AVPlayerItem) {
         let asset = item.asset
-        asset.loadValuesAsynchronously(forKeys: ["tracks"]) {
-            if asset.statusOfValue(forKey: "tracks", error: nil) == .loaded {
-                let tracks = asset.tracks(withMediaType: .video)
-                if let videoTrack = tracks.first {
-                    videoTrack.loadValuesAsynchronously(forKeys: ["preferredTransform"]) { [weak self] in
-                        guard let self = self, !self.disposed else { return }
-                        if videoTrack.statusOfValue(forKey: "preferredTransform", error: nil) == .loaded {
-                            self.preferredTransform = self.fixTransform(videoTrack)
-                            let videoComposition = self.getVideoComposition(transform: self.preferredTransform, asset: asset, videoTrack: videoTrack)
-                            item.videoComposition = videoComposition
-                        }
+        if #available(iOS 15.0, *) {
+            Task { [weak self] in
+                // duration too: onReadyToPlay reads asset.duration, which
+                // would otherwise block main the same way.
+                _ = try? await asset.load(.duration)
+                let found = (try? await asset.loadTracks(withMediaType: .video))?.first
+                var usable: AVAssetTrack?
+                if let track = found,
+                   (try? await track.load(.preferredTransform, .naturalSize, .nominalFrameRate)) != nil {
+                    usable = track
+                }
+                let videoTrack = usable
+                let hasVideo = found != nil
+                DispatchQueue.main.async { [weak self] in
+                    self?.onVideoTrackLoaded(item, hasVideo: hasVideo, videoTrack: videoTrack)
+                }
+            }
+        } else {
+            // iOS 13/14 (podspec minimum; the app itself targets 15).
+            asset.loadValuesAsynchronously(forKeys: ["tracks", "duration"]) { [weak self] in
+                let track = asset.statusOfValue(forKey: "tracks", error: nil) == .loaded
+                    ? asset.tracks(withMediaType: .video).first : nil
+                guard let videoTrack = track else {
+                    DispatchQueue.main.async { [weak self] in self?.onVideoTrackLoaded(item, hasVideo: false, videoTrack: nil) }
+                    return
+                }
+                videoTrack.loadValuesAsynchronously(forKeys: ["preferredTransform"]) { [weak self] in
+                    let ok = videoTrack.statusOfValue(forKey: "preferredTransform", error: nil) == .loaded
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onVideoTrackLoaded(item, hasVideo: true, videoTrack: ok ? videoTrack : nil)
                     }
                 }
             }
         }
-        addObservers(item)
+    }
+
+    private func onVideoTrackLoaded(_ item: AVPlayerItem, hasVideo: Bool, videoTrack: AVAssetTrack?) {
+        // A newer data source replaced this item while it loaded.
+        guard !disposed, player.currentItem === item else { return }
+        assetHasVideo = hasVideo
+        if let videoTrack = videoTrack {
+            preferredTransform = fixTransform(videoTrack)
+            item.videoComposition = getVideoComposition(transform: preferredTransform, asset: item.asset, videoTrack: videoTrack)
+        }
+        onReadyToPlay()
     }
 
     private func handleStalled() {
@@ -489,8 +529,9 @@ public class BetterPlayer: NSObject, FlutterPlatformView, FlutterStreamHandler, 
         var width = size.width
         var height = size.height
 
-        let asset = player.currentItem!.asset
-        let onlyAudio = asset.tracks(withMediaType: .video).count == 0
+        // Tracks still loading; onVideoTrackLoaded calls back in.
+        guard let hasVideo = assetHasVideo else { return }
+        let onlyAudio = !hasVideo
         if !onlyAudio && height == .zero && width == .zero {
             return
         }
