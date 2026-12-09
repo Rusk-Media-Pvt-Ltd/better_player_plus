@@ -74,13 +74,13 @@ public class SwiftBetterPlayerPlugin: NSObject, FlutterPlugin, FlutterPlatformVi
     }
 
     private func setRemoteCommandsNotificationActive() {
-        try? AVAudioSession.sharedInstance().setActive(true)
+        betterPlayerAudioSessionQueue.async { try? AVAudioSession.sharedInstance().setActive(true) }
         UIApplication.shared.beginReceivingRemoteControlEvents()
     }
 
     private func setRemoteCommandsNotificationNotActive() {
         if players.isEmpty {
-            try? AVAudioSession.sharedInstance().setActive(false)
+            betterPlayerAudioSessionQueue.async { try? AVAudioSession.sharedInstance().setActive(false) }
         }
         UIApplication.shared.endReceivingRemoteControlEvents()
     }
@@ -299,7 +299,11 @@ extension SwiftBetterPlayerPlugin {
             setRemoteCommandsNotificationNotActive()
             players.removeValue(forKey: textureId)
             player.dispose()
-            if players.isEmpty { try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation]) }
+            if players.isEmpty {
+                betterPlayerAudioSessionQueue.async {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+                }
+            }
             result(nil)
         case "setLooping":
             if let looping = (argsMap["looping"] as? NSNumber)?.boolValue { player.isLooping = looping }

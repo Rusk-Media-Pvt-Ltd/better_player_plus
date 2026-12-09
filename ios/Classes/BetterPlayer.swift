@@ -11,6 +11,11 @@ private var playbackBufferEmptyContext = 0
 private var playbackBufferFullContext = 0
 private var presentationSizeContext = 0
 
+// AVAudioSession.setActive is a synchronous XPC to the media server; on the
+// main thread a slow server hangs the app (same class as the background
+// SetRate deadlock). Serial, so activate/deactivate keep their order.
+let betterPlayerAudioSessionQueue = DispatchQueue(label: "better_player.audio_session")
+
 public class BetterPlayer: NSObject, FlutterPlatformView, FlutterStreamHandler, AVPictureInPictureControllerDelegate {
     public private(set) var player: AVPlayer
     public private(set) var loaderDelegate: BetterPlayerEzDrmAssetsLoaderDelegate?
