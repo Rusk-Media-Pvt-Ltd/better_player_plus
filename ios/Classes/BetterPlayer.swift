@@ -100,6 +100,19 @@ public class BetterPlayer: NSObject, FlutterPlatformView, FlutterStreamHandler, 
                 // playing, force-kill required).
                 self?.appIsActive = true
             },
+            // Headphones / AirPods removed: AVPlayer pauses itself, but with
+            // isPlaying still true the rate observer read that as a stall and
+            // the stall check resumed playback on the speaker. Pause for real
+            // and tell Dart (VideoPlayerController pauses on "pause"), so the
+            // UI shows paused. Only the player that was playing reacts.
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+                guard let self = self, self.isPlaying,
+                      let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
+                self.gateLog("route oldDeviceUnavailable -> pause")
+                self.pause()
+                self.eventSink?(["event": "pause", "key": self.key as Any])
+            },
         ]
     }
 
